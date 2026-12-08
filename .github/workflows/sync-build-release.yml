@@ -1,0 +1,108 @@
+name: Sync upstream, build and release
+
+on:
+  schedule:
+    - cron: '0 18 * * *' # 每天 02:00 (UTC+8)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-build-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: x86rc/vmp-lazy-unpack
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+      sha: ${{ steps.sync.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream and push
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "$UPSTREAM_BRANCH"
+          before=$(git rev-parse HEAD)
+          git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
+          after=$(git rev-parse HEAD)
+          if [ "$before" != "$after" ]; then
+            changed=true
+            git push origin "HEAD:${UPSTREAM_BRANCH}"
+          else
+            changed=false
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "sha=$after" >> "$GITHUB_OUTPUT"
+          echo "Synced ${UPSTREAM_REPO}@${after} (changed=${changed})" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/vmp-unpack | Out-Null
+          Copy-Item artifacts/release/vmp-unpack.exe dist/vmp-unpack/
+          Copy-Item catalog dist/vmp-unpack/catalog -Recurse
+          Copy-Item README.md, LICENSE.md, COMMERCIAL.md dist/vmp-unpack/
+          Compress-Archive -Path dist/vmp-unpack -DestinationPath vmp-unpack-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vmp-unpack-windows-x64
+          path: vmp-unpack-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: [sync, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vmp-unpack-windows-x64
+
+      - name: Compute tag
+        id: tag
+        run: |
+          sha="${{ needs.sync.outputs.sha }}"
+          echo "tag=auto-$(date -u +%Y%m%d)-${sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Auto build ${{ steps.tag.outputs.tag }}
+          body: |
+            Automated build synced from upstream [${{ env.UPSTREAM_REPO }}](https://github.com/${{ env.UPSTREAM_REPO }}).
+
+            Upstream commit: https://github.com/${{ env.UPSTREAM_REPO }}/commit/${{ steps.tag.outputs.sha }}
+
+            Windows x64 binary (use `--32bit` for 32-bit targets). Keep the `catalog` folder next to `vmp-unpack.exe`.
+          files: vmp-unpack-windows-x64.zip
+          fail_on_unmatched_files: true
